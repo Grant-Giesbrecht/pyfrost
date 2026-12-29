@@ -102,6 +102,9 @@ log = LogPile()
 
 log.info(f"{id_str}Server online")
 
+class _ClientDisconnected(ConnectionError):
+	"""Stop the current command when the client socket can no longer be read."""
+
 class ServerAgent (threading.Thread):
 	""" Each instance of this class will live in a separate thread on the server. It
 	doesn't model a user/client, but an instance of a user/client
@@ -420,7 +423,7 @@ class ServerAgent (threading.Thread):
 		if self.state == ServerAgent.TS_HAND: # Perform handshake
 			
 			# Get requested operation from client
-			cmd = get_ptstring(self.sock)
+			cmd = self._read_chunk().decode()
 			
 			# Login handshake
 			if cmd != "HS":
@@ -884,6 +887,16 @@ class ServerAgent (threading.Thread):
 
 		return True
 		
+	def _read_chunk(self):
+		"""An empty read is EOF, even when only part of a packet has arrived."""
+		try:
+			chunk = self.sock.recv(PACKET_SIZE)
+		except OSError as exc:
+			raise _ClientDisconnected(str(exc)) from exc
+		if not chunk:
+			raise _ClientDisconnected("Client closed the connection")
+		return chunk
+
 	def recv(self):
 		""" Receives and decrypts binary data from the client using AES encryption."""
 		
@@ -900,7 +913,7 @@ class ServerAgent (threading.Thread):
 			self.log.lowdebug(f"recv: reading from socket. Loop=>{loop_count}<, len(data_raw)=>{len(data_raw)}<, len_block_len=>{len_block_len}<, primary_len=>{primary_len}<", detail=f"data={data_raw}")
 			
 			# Receive data and add to packet
-			data_raw += self.sock.recv(PACKET_SIZE)
+			data_raw += self._read_chunk()
 			
 			# Abort if data too short
 			if len(data_raw) < 3:
@@ -1168,21 +1181,19 @@ class ServerAgent (threading.Thread):
 
 	def run(self):
 		""" Main loop. Engages when the thread is started. """
-		
-		# count = 5
-		
-		# Run main loop
-		while self.state != ServerAgent.TS_EXIT:
-			
-			# count -= 1
-			
-			self.log.debug(f"{self.id_str}Restarting loop. State = {self.state}")
-			
-			# if count <= 0:
-			# 	print("exceeded count limit")
-			# 	break
-			
-			self.main_loop()
+		try:
+			while self.state != ServerAgent.TS_EXIT:
+				self.log.debug(f"{self.id_str}Restarting loop. State = {self.state}")
+				self.main_loop()
+		except _ClientDisconnected as exc:
+			self.log.info(f"{self.id_str}Client disconnected. ({exc})")
+		finally:
+			self.prepare_exit()
+			try:
+				if self.auth_user is not None:
+					self.logout()
+			finally:
+				self.sock.close()
 
 def garbage_collect_thread_main():
 	""" This thread periodically checks for global resources on the server that are no longer
